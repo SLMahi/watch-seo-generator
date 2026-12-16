@@ -20,7 +20,16 @@ const connectDB = async () => {
   return true;
 };
 
-const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
+let ai = null;
+const getAI = () => {
+  if (!process.env.GEMINI_API_KEY) {
+    throw new Error(
+      'GEMINI_API_KEY is not set. Add it under Vercel > Project > Settings > Environment Variables, then redeploy.'
+    );
+  }
+  if (!ai) ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
+  return ai;
+};
 
 app.get('/api/health', (req, res) => {
   res.json({ status: 'ok', service: 'watch-seo-generator' });
@@ -52,21 +61,30 @@ app.post('/api/generate', async (req, res) => {
       }
     `;
 
-    const response = await ai.models.generateContent({
-      model: 'gemini-2.5-flash',
-      contents: [
-        prompt,
-        {
-          inlineData: {
-            data: imageBase64,
-            mimeType: mimeType || 'image/jpeg',
-          },
-        },
-      ],
-    });
+    let response;
+    try {
+      response = await getAI().models.generateContent({
+        model: 'gemini-2.5-flash',
+        contents: [
+          { role: 'user', parts: [
+            { text: prompt },
+            { inlineData: { data: imageBase64, mimeType: mimeType || 'image/jpeg' } },
+          ] },
+        ],
+      });
+    } catch (aiErr) {
+      console.error('Gemini request failed:', aiErr);
+      throw new Error(`Gemini request failed: ${aiErr.message}`);
+    }
 
     const rawText = (response.text || '').replace(/```json|```/g, '').trim();
-    const parsedData = JSON.parse(rawText);
+    let parsedData;
+    try {
+      parsedData = JSON.parse(rawText);
+    } catch {
+      console.error('Gemini returned non-JSON:', rawText.slice(0, 500));
+      throw new Error('Gemini returned a response that was not valid JSON. Try a clearer photo.');
+    }
 
     try {
       const dbReady = await connectDB();
@@ -86,7 +104,7 @@ app.post('/api/generate', async (req, res) => {
   } catch (error) {
     console.error('Generation Error:', error);
     return res.status(500).json({
-      error: 'Failed to analyze the watch image. Please check your GEMINI_API_KEY and try again.',
+      error: `Failed to analyze the watch image. ${error.message}`,
     });
   }
 });
