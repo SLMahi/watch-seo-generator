@@ -31,6 +31,31 @@ const getAI = () => {
   return ai;
 };
 
+const RETRYABLE_PATTERN = /\b(503|429|500)\b|UNAVAILABLE|high demand|overloaded|RESOURCE_EXHAUSTED/i;
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// Retries temporary Gemini failures (503 overload, 429 rate limit) with backoff,
+// then tries an optional fallback model set via GEMINI_FALLBACK_MODEL.
+const generateWithRetry = async (params) => {
+  const models = [...new Set([params.model, process.env.GEMINI_FALLBACK_MODEL].filter(Boolean))];
+  const MAX_ATTEMPTS = 3;
+  let lastErr;
+
+  for (const model of models) {
+    for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+      try {
+        return await getAI().models.generateContent({ ...params, model });
+      } catch (err) {
+        lastErr = err;
+        if (!RETRYABLE_PATTERN.test(err.message || '')) throw err;
+        console.warn(`Gemini ${model} busy (attempt ${attempt}/${MAX_ATTEMPTS})`);
+        if (attempt < MAX_ATTEMPTS) await sleep(1500 * 2 ** (attempt - 1));
+      }
+    }
+  }
+  throw lastErr;
+};
+
 app.get('/api/health', (req, res) => {
   res.json({ status: 'ok', service: 'watch-seo-generator' });
 });
@@ -63,7 +88,7 @@ app.post('/api/generate', async (req, res) => {
 
     let response;
     try {
-      response = await getAI().models.generateContent({
+      response = await generateWithRetry({
         model: process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite',
         contents: [
           { role: 'user', parts: [
@@ -74,6 +99,9 @@ app.post('/api/generate', async (req, res) => {
       });
     } catch (aiErr) {
       console.error('Gemini request failed:', aiErr);
+      if (RETRYABLE_PATTERN.test(aiErr.message || '')) {
+        throw new Error('Gemini is busy right now. Wait a minute and try again.');
+      }
       throw new Error(`Gemini request failed: ${aiErr.message}`);
     }
 
